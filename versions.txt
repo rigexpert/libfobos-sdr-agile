@@ -1,3 +1,7 @@
+
+- proper libusb handling
+- fobos_sdr_get_rx_failures()
+
 v.3.3.0
 
 - hw rev.4.x.x support

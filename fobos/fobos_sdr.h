@@ -13,6 +13,7 @@
 //  2025.08.25 - v.3.1.0 - VGA gain fixed
 //  2025.10.23 - v.3.1.0 - new software DC filter
 //  2026.03.10 - v.3.3.0 - HW rev.4 support
+//  2026.12.28 - fobos_sdr_get_rx_failures()
 //==============================================================================
 #ifndef LIB_FOBOS_SDR_H
 #define LIB_FOBOS_SDR_H
@@ -144,6 +145,13 @@ API_EXPORT int CALL_CONV fobos_sdr_read_async(
 // (!) does not terminate the streamming immediately
 // (!) actual streaming completion depends on libusb behaviour
 API_EXPORT int CALL_CONV fobos_sdr_cancel_async(struct fobos_sdr_dev_t * dev);
+
+// returns the number of failed usb transfers since the last fobos_sdr_read_async() start or the last clear
+//         FOBOS_ERR_ if some error happened
+// clear_it: 0 - keep the counter, otherwise reset it to 0 after reading
+// (!) non zero value means a possible gap in the samples, the exact number of lost samples is unknown
+// (!) async mode only, use clear_it from inside the rx callback, otherwise some failures may be missed
+API_EXPORT int CALL_CONV fobos_sdr_get_rx_failures(struct fobos_sdr_dev_t * dev, int clear_it);
 
 // set user general purpose output bits (0x00 .. 0xFF)
 API_EXPORT int CALL_CONV fobos_sdr_set_user_gpo(struct fobos_sdr_dev_t * dev, uint8_t value);

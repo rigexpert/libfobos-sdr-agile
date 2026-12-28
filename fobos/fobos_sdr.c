@@ -13,6 +13,7 @@
 //  2025.08.25 - v.3.1.0 - VGA gain fixed
 //  2025.10.23 - v.3.1.0 - new software DC filter
 //  2026.03.10 - v.3.3.0 - HW rev.4 support
+//  2026.12.28 - fobos_sdr_get_rx_failures()
 //==============================================================================
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
@@ -63,6 +64,7 @@
 #define FOBOS_MAX_BUF_COUNT     64
 #define FOBOS_MIN_BUF_LENGTH    8192
 #define FOBOS_DEF_BUF_LENGTH    65536
+#define FOBOS_MAX_ERRORS_FACTOR 2 
 #define LIBUSB_BULK_TIMEOUT     0
 #define LIBUSB_BULK_IN_ENDPOINT 0x81
 #ifndef LIBUSB_CALL
@@ -82,7 +84,8 @@ struct fobos_sdr_dev_t
     //=== libusb ===============================================================
     libusb_context *libusb_ctx;
     struct libusb_device_handle *libusb_devh;
-    uint32_t transfers_count;
+    uint32_t transfers_count;  // allocated transfers
+    uint32_t transfers_active; // transfers still owned by libusb
     uint32_t transfer_buf_size;
     uint32_t packs_per_transfer;
     struct libusb_transfer **transfer;
@@ -1012,12 +1015,18 @@ int fobos_sdr_alloc_buffers(struct fobos_sdr_dev_t *dev)
     }
     if (!dev->transfer)
     {
-        dev->transfer = malloc(dev->transfers_count * sizeof(struct libusb_transfer *));
-        if (dev->transfer)
+        // zero filled, so fobos_sdr_free_buffers() can handle a partial allocation
+        dev->transfer = calloc(dev->transfers_count, sizeof(struct libusb_transfer *));
+        if (!dev->transfer)
         {
-            for (i = 0; i < dev->transfers_count; i++)
+            return FOBOS_ERR_NO_MEM;
+        }
+        for (i = 0; i < dev->transfers_count; i++)
+        {
+            dev->transfer[i] = libusb_alloc_transfer(0);
+            if (!dev->transfer[i])
             {
-                dev->transfer[i] = libusb_alloc_transfer(0);
+                return FOBOS_ERR_NO_MEM;
             }
         }
     }
@@ -1025,10 +1034,10 @@ int fobos_sdr_alloc_buffers(struct fobos_sdr_dev_t *dev)
     {
         return FOBOS_ERR_NO_MEM;
     }
-    dev->transfer_buf = malloc(dev->transfers_count * sizeof(unsigned char *));
-    if (dev->transfer_buf)
+    dev->transfer_buf = calloc(dev->transfers_count, sizeof(unsigned char *));
+    if (!dev->transfer_buf)
     {
-        memset(dev->transfer_buf, 0, dev->transfers_count * sizeof(unsigned char*));
+        return FOBOS_ERR_NO_MEM;
     }
 #if defined(ENABLE_ZEROCOPY) && defined (__linux__) && LIBUSB_API_VERSION >= 0x01000105
     printf_internal("Allocating %d zero-copy buffers\n", dev->transfers_count);
@@ -1061,6 +1070,7 @@ int fobos_sdr_alloc_buffers(struct fobos_sdr_dev_t *dev)
             if (dev->transfer_buf[i])
             {
                 libusb_dev_mem_free(dev->libusb_devh, dev->transfer_buf[i], dev->transfer_buf_size);
+                dev->transfer_buf[i] = NULL;
             }
         }
     }
@@ -1127,48 +1137,52 @@ int fobos_sdr_free_buffers(struct fobos_sdr_dev_t *dev)
 static void LIBUSB_CALL _libusb_callback(struct libusb_transfer *transfer)
 {
     struct fobos_sdr_dev_t *dev = (struct fobos_sdr_dev_t *)transfer->user_data;
-    if (LIBUSB_TRANSFER_COMPLETED == transfer->status)
+    if (FOBOS_CANCELING != dev->rx_async_status)
     {
-        if (transfer->actual_length == (int)dev->transfer_buf_size)
+        if ((LIBUSB_TRANSFER_COMPLETED == transfer->status) &&
+            (transfer->actual_length == (int)dev->transfer_buf_size))
         {
-            //printf_internal(".");
-            if (FOBOS_CANCELING != dev->rx_async_status)
+            // forgive errors gradually, so a mostly failing stream still reaches the limit
+            if (dev->transfer_errors > 0)
             {
-                dev->rx_buff_counter++;
-                fobos_sdr_convert_all(dev, transfer->buffer, transfer->actual_length, dev->rx_buff);
-                uint32_t complex_samples_count = transfer->actual_length / 4;
-                if (dev->rx_cb)
-                {
-                    dev->rx_cb(dev->rx_buff, complex_samples_count, dev, dev->rx_cb_usrer);
-                }
+                dev->transfer_errors--;
+            }
+            dev->rx_buff_counter++;
+            fobos_sdr_convert_all(dev, transfer->buffer, transfer->actual_length, dev->rx_buff);
+            uint32_t complex_samples_count = transfer->actual_length / 4;
+            if (dev->rx_cb)
+            {
+                dev->rx_cb(dev->rx_buff, complex_samples_count, dev, dev->rx_cb_usrer);
             }
         }
         else
         {
-            printf_internal("E");
+            // a stalled endpoint is not recovered here: resubmitting keeps failing until the limit is reached
             dev->rx_failures++;
-        }
-        libusb_submit_transfer(transfer);
-        dev->transfer_errors = 0;
-    }
-    else if (LIBUSB_TRANSFER_CANCELLED != transfer->status)
-    {
-        printf_internal("transfer->status = %d\n", transfer->status);
-#ifndef _WIN32
-        if (LIBUSB_TRANSFER_ERROR == transfer->status)
-        {
             dev->transfer_errors++;
+            printf_internal("transfer failed: status %d, length %d, errors %d\n", transfer->status, transfer->actual_length, dev->transfer_errors);
+            if ((LIBUSB_TRANSFER_NO_DEVICE == transfer->status) ||
+                (dev->transfer_errors >= FOBOS_MAX_ERRORS_FACTOR * (int)dev->transfers_count))
+            {
+                dev->dev_lost = 1;
+                fobos_sdr_cancel_async(dev);
+            }
         }
-        if (dev->transfer_errors >= (int)dev->transfers_count || LIBUSB_TRANSFER_NO_DEVICE == transfer->status)
+    }
+    // check the status again: rx_cb or the code above may have cancelled the streaming
+    if ((FOBOS_CANCELING != dev->rx_async_status) && !dev->dev_lost)
+    {
+        int result = libusb_submit_transfer(transfer);
+        if (result == 0)
         {
-            dev->dev_lost = 1;
-            fobos_sdr_cancel_async(dev);
+            return; // still owned by libusb
         }
-#else
+        printf_internal("Failed to resubmit transfer, err %d (%s)\n", result, libusb_error_name(result));
         dev->dev_lost = 1;
         fobos_sdr_cancel_async(dev);
-#endif
     }
+    // not resubmitted, libusb does not own this transfer any more
+    dev->transfers_active--;
 }
 //==============================================================================
 int fobos_sdr_read_async(struct fobos_sdr_dev_t * dev, fobos_sdr_cb_t cb, void *user, uint32_t buf_count, uint32_t buf_length)
@@ -1186,7 +1200,16 @@ int fobos_sdr_read_async(struct fobos_sdr_dev_t * dev, fobos_sdr_cb_t cb, void *
     {
         return FOBOS_ERR_ASYNC_IN_SYNC;
     }
+    if (dev->transfers_active > 0)
+    {
+        // the previous streaming could not be shut down properly, reopen the device
+        return FOBOS_ERR_LIBUSB;
+    }
     result = FOBOS_ERR_OK;
+    int start_error = FOBOS_ERR_OK;
+    dev->dev_lost = 0;
+    dev->transfer_errors = 0;
+    dev->rx_failures = 0;
     struct timeval tv0 = { 0, 0 };
     struct timeval tv1 = { 1, 0 };
     struct timeval tvx = { 0, 10000 };
@@ -1221,12 +1244,21 @@ int fobos_sdr_read_async(struct fobos_sdr_dev_t * dev, fobos_sdr_cb_t cb, void *
     dev->transfer_buf_size = buf_length * 4; //raw int16 buff size
 
     result = fobos_sdr_alloc_buffers(dev);
+    if (result == FOBOS_ERR_OK)
+    {
+        dev->rx_buff = (float*)malloc(buf_length * 2 * sizeof(float));
+        if (!dev->rx_buff)
+        {
+            result = FOBOS_ERR_NO_MEM;
+        }
+    }
     if (result != FOBOS_ERR_OK)
     {
+        fobos_sdr_free_buffers(dev); // handles a partial allocation
+        dev->rx_async_cancel = 0;
+        dev->rx_async_status = FOBOS_IDDLE;
         return result;
     }
-
-    dev->rx_buff = (float*)malloc(buf_length * 2 * sizeof(float));
 
     fobos_sdr_fx3_cmd(dev, FOBOS_SDR_CMD, CMD_START, dev->packs_per_transfer);
 
@@ -1240,74 +1272,77 @@ int fobos_sdr_read_async(struct fobos_sdr_dev_t * dev, fobos_sdr_cb_t cb, void *
             _libusb_callback,
             (void *)dev,
             LIBUSB_BULK_TIMEOUT);
+    }
 
+    for (i = 0; i < dev->transfers_count; ++i)
+    {
+        dev->transfers_active++;
         result = libusb_submit_transfer(dev->transfer[i]);
         if (result < 0)
         {
-            printf_internal("Failed to submit transfer #%i, err %i\n", i, result);
-            dev->rx_async_status = FOBOS_CANCELING;
+            dev->transfers_active--;
+            printf_internal("Failed to submit transfer #%u, err %d (%s)\n", i, result, libusb_error_name(result));
+            start_error = (result == LIBUSB_ERROR_NO_MEM) ? FOBOS_ERR_NO_MEM : FOBOS_ERR_LIBUSB;
             break;
         }
     }
 
-    dev->rx_async_status = FOBOS_RUNNING;
-    printf_internal("FOBOS_RUNNING...\n");
-    enum fobos_async_status status = FOBOS_IDDLE;
-    while (FOBOS_IDDLE != dev->rx_async_status)
+    if (start_error == FOBOS_ERR_OK)
     {
-        //printf_internal(" >%d< ", (int)dev->rx_async_status);
+        dev->rx_async_status = FOBOS_RUNNING;
+        printf_internal("FOBOS_RUNNING...\n");
+    }
+    while ((start_error == FOBOS_ERR_OK) && (FOBOS_RUNNING == dev->rx_async_status) && !dev->dev_lost)
+    {
         result = libusb_handle_events_timeout_completed(dev->libusb_ctx, &tv1, &dev->rx_async_cancel);
+        if (result == LIBUSB_ERROR_INTERRUPTED)
+        {
+            result = FOBOS_ERR_OK;
+        }
         if (result < 0)
         {
             printf_internal("libusb_handle_events_timeout_completed returned: %d\n", result);
-            if (result == LIBUSB_ERROR_INTERRUPTED)
-            {
-                continue;
-            }
-            else
-            {
-                break;
-            }
-        }
-        if (FOBOS_CANCELING == dev->rx_async_status)
-        {
-            printf_internal("FOBOS_CANCELING...\n");
-            status = FOBOS_IDDLE;
-            if (!dev->transfer)
-            {
-                break;
-            }
-            for (i = 0; i < dev->transfers_count; ++i)
-            {
-                //printf_internal(" ~%d \n", i);
-                if (!dev->transfer[i])
-                    continue;
-                if (LIBUSB_TRANSFER_CANCELLED != dev->transfer[i]->status)
-                {
-                    struct libusb_transfer * xf = dev->transfer[i];
-                    printf_internal(" ~%08x", xf->flags);
-                    
-                    result = libusb_cancel_transfer(dev->transfer[i]);
-                    libusb_handle_events_timeout_completed(dev->libusb_ctx, &tvx, NULL);
-                    if (result < 0)
-                    {
-                        printf_internal("libusb_cancel_transfer[%d] returned: %d %s\n", i, result, libusb_error_name(result));
-                        continue;
-                    }
-                    status = FOBOS_CANCELING;
-                }
-            }
-            if (dev->dev_lost || FOBOS_IDDLE == status)
-            {
-                libusb_handle_events_timeout_completed(dev->libusb_ctx, &tvx, NULL);
-                break;
-            }
+            break;
         }
     }
+
+    // the only shutdown path: normal cancel, failed start, lost device, event error
+    // buffers must not be released until libusb gives all the transfers back
+    dev->rx_async_status = FOBOS_CANCELING;
+    printf_internal("FOBOS_CANCELING...\n");
+    while (dev->transfers_active > 0)
+    {
+        for (i = 0; i < dev->transfers_count; ++i)
+        {
+            // LIBUSB_ERROR_NOT_FOUND is expected for not active or already cancelling transfers
+            libusb_cancel_transfer(dev->transfer[i]);
+        }
+        // rx_async_cancel may be already set, so do not pass it here, otherwise no events will be handled
+        int drain_result = libusb_handle_events_timeout_completed(dev->libusb_ctx, &tvx, NULL);
+        if ((drain_result < 0) && (drain_result != LIBUSB_ERROR_INTERRUPTED))
+        {
+            printf_internal("could not complete %u transfers, err %d (%s)\n", dev->transfers_active, drain_result, libusb_error_name(drain_result));
+            result = FOBOS_ERR_LIBUSB;
+            break;
+        }
+    }
+    if ((result == FOBOS_ERR_OK) && dev->dev_lost)
+    {
+        result = FOBOS_ERR_LIBUSB;
+    }
+    if (start_error != FOBOS_ERR_OK)
+    {
+        result = start_error;
+    }
+
     fobos_sdr_fx3_cmd(dev, FOBOS_SDR_CMD, CMD_STOP, 0);
-    fobos_sdr_free_buffers(dev);
-    free(dev->rx_buff);
-    dev->rx_buff = NULL;
+    if (dev->transfers_active == 0)
+    {
+        fobos_sdr_free_buffers(dev);
+        free(dev->rx_buff);
+        dev->rx_buff = NULL;
+    }
+    // otherwise leak the buffers intentionally: libusb may still write to them
     dev->rx_async_status = FOBOS_IDDLE;
     dev->rx_async_cancel = 0;
     return result;
@@ -1329,6 +1364,21 @@ int fobos_sdr_cancel_async(struct fobos_sdr_dev_t * dev)
         dev->rx_async_cancel = 1;
     }
     return 0;
+}
+//==============================================================================
+int fobos_sdr_get_rx_failures(struct fobos_sdr_dev_t * dev, int clear_it)
+{
+    int result = fobos_sdr_check(dev);
+    if (result != FOBOS_ERR_OK)
+    {
+        return result;
+    }
+    result = (int)dev->rx_failures;
+    if (clear_it)
+    {
+        dev->rx_failures = 0;
+    }
+    return result;
 }
 //==============================================================================
 int fobos_sdr_start_sync(struct fobos_sdr_dev_t * dev, uint32_t buf_length)
